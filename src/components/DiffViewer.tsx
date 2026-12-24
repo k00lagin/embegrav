@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { File, PatchDiff, type FileDiffOptions, type FileOptions } from '@pierre/diffs/react'
+import {
+  File,
+  PatchDiff,
+  type FileDiffOptions,
+  type FileOptions,
+  type SelectedLineRange,
+} from '@pierre/diffs/react'
 import type { ChangedFile } from '@shared/types'
-import { splitPatchHunks } from '@shared/patch'
+import {
+  findChangedHunkLine,
+  resolveSelectedHunkLines,
+  splitPatchHunks,
+  type PatchHunk,
+} from '@shared/patch'
 import type { RepoActions } from '@/hooks/useRepoActions'
 import { api } from '@/api'
 import { useTheme } from '@/theme/ThemeProvider'
@@ -60,6 +71,197 @@ const STATUS_LABEL: Record<string, string> = {
   '?': 'Untracked',
 }
 
+const HUNK_PATCH_UNSAFE_CSS = `[data-separator='simple'] { display: none; }`
+
+function formatLineActionLabel(action: 'stageHunk' | 'unstageHunk', count: number): string {
+  const verb = action === 'stageHunk' ? 'Stage' : 'Unstage'
+  return count === 1 ? `${verb} line` : `${verb} ${count} lines`
+}
+
+interface HunkSectionProps {
+  hunk: PatchHunk
+  index: number
+  hunkAction: 'stageHunk' | 'unstageHunk'
+  diffStyle: 'unified' | 'split'
+  baseOptions: FileDiffOptions<undefined, undefined>
+  selectedRange: SelectedLineRange | null
+  disabled: boolean
+  busyHunk: boolean
+  busyLines: boolean
+  onSelectRange: (index: number, range: SelectedLineRange | null) => void
+  onApplyHunk: (index: number) => void
+  onApplyLines: (index: number, lines: number[]) => void
+}
+
+function HunkSection({
+  hunk,
+  index,
+  hunkAction,
+  diffStyle,
+  baseOptions,
+  selectedRange,
+  disabled,
+  busyHunk,
+  busyLines,
+  onSelectRange,
+  onApplyHunk,
+  onApplyLines,
+}: HunkSectionProps) {
+  const [hoveredLineIndex, setHoveredLineIndex] = useState<number | null>(null)
+  const selectedLineIndices = useMemo(
+    () => resolveSelectedHunkLines(hunk, selectedRange, diffStyle),
+    [hunk, selectedRange, diffStyle],
+  )
+  const verb = hunkAction === 'stageHunk' ? 'Stage' : 'Unstage'
+  const hunkOptions = useMemo<FileDiffOptions<undefined, undefined>>(
+    () => ({
+      ...baseOptions,
+      hunkSeparators: 'simple',
+      loadDiffFiles: undefined,
+      unsafeCSS: HUNK_PATCH_UNSAFE_CSS,
+      enableLineSelection: true,
+      enableGutterUtility: true,
+      lineHoverHighlight: 'both',
+      onLineSelected: (range) => onSelectRange(index, range),
+      onLineEnter: (props) => {
+        if (props.lineType === 'change-addition' || props.lineType === 'change-deletion') {
+          const lineIdx = findChangedHunkLine(hunk, props.lineNumber, props.annotationSide)
+          setHoveredLineIndex(lineIdx)
+        } else {
+          setHoveredLineIndex(null)
+        }
+      },
+      onLineLeave: () => setHoveredLineIndex(null),
+    }),
+    [baseOptions, hunk, index, onSelectRange],
+  )
+
+  const renderGutterUtility = useCallback(
+    (getHoveredLine: () => { lineNumber: number; side: 'deletions' | 'additions' } | undefined) => {
+      if (selectedLineIndices.length > 0) {
+        const label = formatLineActionLabel(hunkAction, selectedLineIndices.length)
+        return (
+          <button
+            type="button"
+            className="diff-gutter-action"
+            title={label}
+            aria-label={`Quick ${label.toLowerCase()} in hunk ${index + 1}`}
+            disabled={disabled}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation()
+              onApplyLines(index, selectedLineIndices)
+            }}
+          >
+            {hunkAction === 'stageHunk' ? (
+              <IconPlus className="w-3 h-3" />
+            ) : (
+              <IconMinus className="w-3 h-3" />
+            )}
+          </button>
+        )
+      }
+      if (hoveredLineIndex === null) return null
+      const label = `${verb} line`
+      return (
+        <button
+          type="button"
+          className="diff-gutter-action"
+          title={label}
+          aria-label={`Quick ${label.toLowerCase()} in hunk ${index + 1}`}
+          disabled={disabled}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation()
+            const hovered = getHoveredLine()
+            const targetIdx = hovered
+              ? findChangedHunkLine(hunk, hovered.lineNumber, hovered.side)
+              : hoveredLineIndex
+            if (targetIdx !== null) onApplyLines(index, [targetIdx])
+          }}
+        >
+          {hunkAction === 'stageHunk' ? (
+            <IconPlus className="w-3 h-3" />
+          ) : (
+            <IconMinus className="w-3 h-3" />
+          )}
+        </button>
+      )
+    },
+    [disabled, hoveredLineIndex, hunk, hunkAction, index, onApplyLines, selectedLineIndices, verb],
+  )
+
+  const lineActionText = formatLineActionLabel(hunkAction, selectedLineIndices.length)
+  return (
+    <section aria-label={`Hunk ${index + 1}`} className="border-b border-border last:border-b-0">
+      <div className="sticky top-0 z-10 flex items-center gap-2 px-3 py-1 border-b border-border bg-bg-2">
+        <span className="mono text-xs text-fg-muted truncate flex-1" title={hunk.heading}>
+          {hunk.heading}
+        </span>
+        <span className="mono text-xs shrink-0 opacity-85" aria-label={`Hunk ${index + 1} summary`}>
+          {hunk.additions > 0 && <span className="text-success">+{hunk.additions}</span>}
+          {hunk.additions > 0 && hunk.deletions > 0 && ' '}
+          {hunk.deletions > 0 && <span className="text-danger">−{hunk.deletions}</span>}
+        </span>
+        {selectedLineIndices.length > 0 && (
+          <>
+            <button
+              type="button"
+              className="btn shrink-0"
+              aria-label={`${lineActionText} in hunk ${index + 1}`}
+              disabled={disabled}
+              aria-busy={busyLines}
+              onClick={() => onApplyLines(index, selectedLineIndices)}
+            >
+              {busyLines ? (
+                <IconLoader className="w-3.5 h-3.5 animate-spin" />
+              ) : hunkAction === 'stageHunk' ? (
+                <IconPlus className="w-3.5 h-3.5" />
+              ) : (
+                <IconMinus className="w-3.5 h-3.5" />
+              )}
+              {lineActionText}
+            </button>
+            <button
+              type="button"
+              className="icon-btn shrink-0 !w-6 !h-6"
+              title="Clear line selection (Esc)"
+              aria-label={`Clear selection in hunk ${index + 1}`}
+              disabled={disabled}
+              onClick={() => onSelectRange(index, null)}
+            >
+              <IconX className="w-3.5 h-3.5" />
+            </button>
+          </>
+        )}
+        <button
+          type="button"
+          className="btn btn-secondary shrink-0"
+          aria-label={`${verb} hunk ${index + 1}`}
+          disabled={disabled}
+          aria-busy={busyHunk}
+          onClick={() => onApplyHunk(index)}
+        >
+          {busyHunk ? (
+            <IconLoader className="w-3.5 h-3.5 animate-spin" />
+          ) : hunkAction === 'stageHunk' ? (
+            <IconPlus className="w-3.5 h-3.5" />
+          ) : (
+            <IconMinus className="w-3.5 h-3.5" />
+          )}
+          {verb} hunk
+        </button>
+      </div>
+      <PatchDiff
+        patch={hunk.patch}
+        options={hunkOptions}
+        selectedLines={selectedRange}
+        renderGutterUtility={renderGutterUtility}
+      />
+    </section>
+  )
+}
+
 export function DiffViewer({
   repo,
   target: initialTarget,
@@ -111,18 +313,29 @@ export function DiffViewer({
     binary: boolean
     error: string | null
   } | null>(null)
-  const current =
-    state?.repo === repo &&
-    state.target === target &&
-    state.view === view &&
-    state.attempt === attempt &&
-    state.version === version
-  const patch = current ? state.patch : null
-  const binary = current ? state.binary : false
-  const error = current ? state.error : null
+  const sameContext = state?.repo === repo && state.target === target && state.view === view
+  const current = sameContext && state.attempt === attempt && state.version === version
+  // Keep a loaded diff mounted during same-file refreshes so scroll position stays stable,
+  // but clear errors immediately when retrying so the loading indicator appears.
+  const displayed = sameContext && (current || state.error === null) ? state : null
+  const patch = displayed ? displayed.patch : null
+  const binary = displayed ? displayed.binary : false
+  const error = displayed ? displayed.error : null
   const [wrap, setWrap] = useState(false)
   const hunkInFlight = useRef(false)
-  const [pendingHunk, setPendingHunk] = useState<{ target: DiffTarget; index: number } | null>(null)
+  const [pendingAction, setPendingAction] = useState<{
+    target: DiffTarget
+    kind: 'hunk' | 'lines' | 'file'
+    index?: number
+  } | null>(null)
+  const [lineSelectionState, setLineSelectionState] = useState<{
+    patch: string
+    hunkIndex: number
+    range: SelectedLineRange
+  } | null>(null)
+  const activeLineSelection =
+    patch !== null && lineSelectionState?.patch === patch ? lineSelectionState : null
+
   const hunkAction =
     !target.workingComparison && target.file.status !== 'U'
       ? target.to === 'INDEX' && (target.from === 'HEAD' || target.from === 'EMPTY')
@@ -134,24 +347,102 @@ export function DiffViewer({
   const hunks = useMemo(() => (patch && !binary ? splitPatchHunks(patch) : []), [patch, binary])
   const canApplyHunks = !!actions && hunkAction !== null && hunks.length > 0
   const changingHunk =
-    !!pendingHunk || !!actions?.isRunning('stageHunk') || !!actions?.isRunning('unstageHunk')
-  const applyHunk = async (index: number) => {
-    if (!actions || !hunkAction || !patch || changingHunk || hunkInFlight.current) return
+    !!pendingAction ||
+    !!actions?.isRunning('stageHunk') ||
+    !!actions?.isRunning('unstageHunk') ||
+    !!actions?.isRunning('stage') ||
+    !!actions?.isRunning('unstage')
+
+  const switchStageSide = useCallback(
+    (side: 'unstaged' | 'staged') => {
+      if (!hunkAction) return
+      const alreadyOnSide =
+        (side === 'unstaged' && hunkAction === 'stageHunk') ||
+        (side === 'staged' && hunkAction === 'unstageHunk')
+      if (alreadyOnSide) return
+      const next: DiffTarget =
+        side === 'staged'
+          ? {
+              file: { ...target.file, staged: true },
+              from: target.from === 'EMPTY' ? 'EMPTY' : 'HEAD',
+              to: 'INDEX',
+              label: 'HEAD → Index (staged)',
+              siblings: target.siblings,
+            }
+          : {
+              file: { ...target.file, staged: false },
+              from: 'INDEX',
+              to: 'WORKING',
+              label: 'Index → Working tree (unstaged)',
+              siblings: target.siblings,
+            }
+      setLineSelectionState(null)
+      setSelection({ source: initialTarget, target: next })
+      setViewState({ target: next, view: 'diff' })
+    },
+    [hunkAction, initialTarget, target],
+  )
+
+  const handleSelectRange = useCallback(
+    (hunkIndex: number, range: SelectedLineRange | null) => {
+      if (!patch) return
+      if (!range) {
+        setLineSelectionState((prev) => (prev?.hunkIndex === hunkIndex ? null : prev))
+        return
+      }
+      setLineSelectionState({ patch, hunkIndex, range })
+    },
+    [patch],
+  )
+
+  const applyHunk = useCallback(
+    async (index: number, lines?: number[]) => {
+      if (!actions || !hunkAction || !patch || !current || changingHunk || hunkInFlight.current)
+        return
+      hunkInFlight.current = true
+      const kind = lines ? 'lines' : 'hunk'
+      setPendingAction({ target, kind, index })
+      const title = lines
+        ? formatLineActionLabel(hunkAction, lines.length)
+        : hunkAction === 'stageHunk'
+          ? 'Stage hunk'
+          : 'Unstage hunk'
+      try {
+        const ok = await actions.run(
+          title,
+          hunkAction,
+          lines
+            ? { path: target.file.path, patch, hunk: index, lines }
+            : { path: target.file.path, patch, hunk: index },
+          { silent: true },
+        )
+        if (ok) setLineSelectionState(null)
+      } finally {
+        // Reload after failures too: a stale patch must not remain actionable.
+        setAttempt((value) => value + 1)
+        hunkInFlight.current = false
+        setPendingAction(null)
+      }
+    },
+    [actions, changingHunk, current, hunkAction, patch, target],
+  )
+
+  const applyFile = useCallback(async () => {
+    if (!actions || !hunkAction || !current || changingHunk || hunkInFlight.current) return
     hunkInFlight.current = true
-    setPendingHunk({ target, index })
+    setPendingAction({ target, kind: 'file' })
+    const action = hunkAction === 'stageHunk' ? 'stage' : 'unstage'
+    const title = action === 'stage' ? `Stage ${target.file.path}` : `Unstage ${target.file.path}`
     try {
-      await actions.run(hunkAction === 'stageHunk' ? 'Stage hunk' : 'Unstage hunk', hunkAction, {
-        path: target.file.path,
-        patch,
-        hunk: index,
-      })
+      const ok = await actions.run(title, action, { paths: [target.file.path] }, { silent: true })
+      if (ok) setLineSelectionState(null)
     } finally {
-      // Reload after failures too: a stale patch must not remain actionable.
-      retry()
+      setAttempt((value) => value + 1)
       hunkInFlight.current = false
-      setPendingHunk(null)
+      setPendingAction(null)
     }
-  }
+  }, [actions, changingHunk, current, hunkAction, target])
+
   const { resolved, isLight } = useTheme()
 
   useEffect(() => {
@@ -197,11 +488,17 @@ export function DiffViewer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key !== 'Escape') return
+      if (activeLineSelection) {
+        e.preventDefault()
+        setLineSelectionState(null)
+        return
+      }
+      onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+  }, [activeLineSelection, onClose])
 
   const options = useMemo<FileDiffOptions<undefined, undefined>>(
     () => ({
@@ -238,13 +535,6 @@ export function DiffViewer({
     [resolved, isLight, wrap],
   )
 
-  // Each control applies only its displayed block; expanding a partial patch must not
-  // hydrate other changes into that block from the complete files.
-  const hunkOptions = useMemo<FileDiffOptions<undefined, undefined>>(
-    () => ({ ...options, hunkSeparators: 'simple', loadDiffFiles: undefined }),
-    [options],
-  )
-
   const f = target.file
   const counts =
     hunkAction && patch !== null && (hunks.length > 0 || !patch.trim())
@@ -256,6 +546,7 @@ export function DiffViewer({
           { additions: 0, deletions: 0 },
         )
       : f
+  const hasMutableChanges = patch !== null && (binary || patch.trim() !== '')
   return (
     <div
       className="absolute inset-0 z-40 flex flex-col bg-bg"
@@ -267,7 +558,7 @@ export function DiffViewer({
         }
       }}
     >
-      <div className="flex items-center gap-3 px-3 h-9 border-b border-border bg-bg-2 shrink-0">
+      <div className="flex items-center gap-2.5 px-3 h-9 border-b border-border bg-bg-2 shrink-0">
         <span className={`text-xs px-1.5 rounded ${statusClass(f.status)}`}>
           {STATUS_LABEL[f.status] ?? f.status}
         </span>
@@ -309,18 +600,57 @@ export function DiffViewer({
           </span>
           <IconChevronDown className="w-3.5 h-3.5 shrink-0 opacity-70" />
         </button>
-        <span
-          className="text-fg-dim text-xs truncate"
-          title={view === 'diff' ? target.label : revision}
-        >
-          {view === 'diff' ? target.label : revision}
-        </span>
+        {view === 'diff' && hunkAction ? (
+          <div className="diff-stage-toggle shrink-0" role="group" aria-label="Diff side">
+            <button
+              type="button"
+              className={hunkAction === 'stageHunk' ? 'active' : ''}
+              aria-pressed={hunkAction === 'stageHunk'}
+              onClick={() => switchStageSide('unstaged')}
+            >
+              Unstaged
+            </button>
+            <button
+              type="button"
+              className={hunkAction === 'unstageHunk' ? 'active' : ''}
+              aria-pressed={hunkAction === 'unstageHunk'}
+              onClick={() => switchStageSide('staged')}
+            >
+              Staged
+            </button>
+          </div>
+        ) : (
+          <span
+            className="text-fg-dim text-xs truncate"
+            title={view === 'diff' ? target.label : revision}
+          >
+            {view === 'diff' ? target.label : revision}
+          </span>
+        )}
         <span className="flex-1" />
         {view === 'diff' && counts.additions !== null && (
-          <span className="text-xs" aria-label="Change summary">
+          <span className="text-xs shrink-0" aria-label="Change summary">
             <span className="text-success">+{counts.additions}</span>{' '}
             <span className="text-danger">−{counts.deletions}</span>
           </span>
+        )}
+        {view === 'diff' && actions && hunkAction && hasMutableChanges && (
+          <button
+            type="button"
+            className="btn btn-secondary shrink-0 !py-0.5 !px-2 text-xs"
+            disabled={changingHunk || !current}
+            aria-busy={pendingAction?.target === target && pendingAction.kind === 'file'}
+            onClick={() => void applyFile()}
+          >
+            {pendingAction?.target === target && pendingAction.kind === 'file' ? (
+              <IconLoader className="w-3.5 h-3.5 animate-spin" />
+            ) : hunkAction === 'stageHunk' ? (
+              <IconPlus className="w-3.5 h-3.5" />
+            ) : (
+              <IconMinus className="w-3.5 h-3.5" />
+            )}
+            {hunkAction === 'stageHunk' ? 'Stage file' : 'Unstage file'}
+          </button>
         )}
         <select
           aria-label="File view"
@@ -388,7 +718,7 @@ export function DiffViewer({
           className="flex-1 min-w-0 overflow-auto"
           aria-busy={!current}
         >
-          {!current && (
+          {!displayed && (
             <div className="p-4 text-fg-muted flex items-center gap-2">
               <IconLoader className="animate-spin" />{' '}
               {view === 'diff' ? 'Loading diff…' : 'Loading file…'}
@@ -426,18 +756,18 @@ export function DiffViewer({
             </div>
           )}
           {view !== 'diff' &&
-            current &&
+            displayed &&
             error === null &&
-            (state.contents === null ? (
+            (displayed.contents === null ? (
               <div className="p-4 text-fg-muted">
                 File contents are not available (binary or missing).
               </div>
-            ) : state.contents === '' ? (
+            ) : displayed.contents === '' ? (
               <div className="p-4 text-fg-muted">Empty file.</div>
             ) : (
               <File
                 key={`${revision}:${filePath}`}
-                file={{ name: filePath, contents: state.contents }}
+                file={{ name: filePath, contents: displayed.contents }}
                 options={fileOptions}
               />
             ))}
@@ -445,44 +775,66 @@ export function DiffViewer({
             <div className="p-4 text-fg-muted">Binary file — no textual diff available.</div>
           )}
           {patch !== null && !binary && patch.trim() === '' && (
-            <div className="p-4 text-fg-muted">
-              No textual changes (mode change or identical content).
+            <div className="p-4 text-fg-muted flex items-center gap-3 flex-wrap">
+              <span>
+                {hunkAction === 'stageHunk'
+                  ? 'No unstaged changes remain.'
+                  : hunkAction === 'unstageHunk'
+                    ? 'No staged changes remain.'
+                    : 'No textual changes (mode change or identical content).'}
+              </span>
+              {hunkAction && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() =>
+                    switchStageSide(hunkAction === 'stageHunk' ? 'staged' : 'unstaged')
+                  }
+                >
+                  {hunkAction === 'stageHunk' ? 'View staged changes' : 'View unstaged changes'}
+                </button>
+              )}
             </div>
           )}
           {patch !== null &&
             !binary &&
             patch.trim() !== '' &&
             (canApplyHunks ? (
-              hunks.map((hunk, index) => (
-                <section key={`${patch}:${index}`} aria-label={`Hunk ${index + 1}`}>
-                  <div className="flex items-center gap-3 px-3 py-1 border-y border-border bg-bg-2">
-                    <span
-                      className="mono text-xs text-fg-muted truncate flex-1"
-                      title={hunk.heading}
-                    >
-                      {hunk.heading}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-secondary shrink-0"
-                      aria-label={`${hunkAction === 'stageHunk' ? 'Stage' : 'Unstage'} hunk ${index + 1}`}
-                      disabled={changingHunk}
-                      aria-busy={pendingHunk?.target === target && pendingHunk.index === index}
-                      onClick={() => void applyHunk(index)}
-                    >
-                      {pendingHunk?.target === target && pendingHunk.index === index ? (
-                        <IconLoader className="w-4 h-4 animate-spin" />
-                      ) : hunkAction === 'stageHunk' ? (
-                        <IconPlus className="w-4 h-4" />
-                      ) : (
-                        <IconMinus className="w-4 h-4" />
-                      )}
-                      {hunkAction === 'stageHunk' ? 'Stage hunk' : 'Unstage hunk'}
-                    </button>
-                  </div>
-                  <PatchDiff patch={hunk.patch} options={hunkOptions} />
-                </section>
-              ))
+              <div>
+                <div className="px-3 py-1 text-xs text-fg-dim border-b border-border bg-bg flex items-center gap-2">
+                  <span>
+                    {hunks.length === 1 ? '1 hunk' : `${hunks.length} hunks`} — click or drag line
+                    numbers to {hunkAction === 'stageHunk' ? 'stage' : 'unstage'} specific lines.
+                  </span>
+                </div>
+                {hunks.map((hunk, index) => (
+                  <HunkSection
+                    key={`${patch}:${index}`}
+                    hunk={hunk}
+                    index={index}
+                    hunkAction={hunkAction}
+                    diffStyle={diffStyle}
+                    baseOptions={options}
+                    selectedRange={
+                      activeLineSelection?.hunkIndex === index ? activeLineSelection.range : null
+                    }
+                    disabled={changingHunk || !current}
+                    busyHunk={
+                      pendingAction?.target === target &&
+                      pendingAction.kind === 'hunk' &&
+                      pendingAction.index === index
+                    }
+                    busyLines={
+                      pendingAction?.target === target &&
+                      pendingAction.kind === 'lines' &&
+                      pendingAction.index === index
+                    }
+                    onSelectRange={handleSelectRange}
+                    onApplyHunk={(idx) => void applyHunk(idx)}
+                    onApplyLines={(idx, lines) => void applyHunk(idx, lines)}
+                  />
+                ))}
+              </div>
             ) : (
               <PatchDiff
                 key={`${target.from}:${target.to}:${f.path}:${diffStyle}`}
