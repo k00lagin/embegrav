@@ -217,6 +217,26 @@ it('pairs from a link, stores the session, opens the linked repository and clean
   expect(window.location.hash).toBe('#keep=1')
 })
 
+it('copies each pairing command without submitting the token', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => json({ error: 'Unauthorized' }, 401)),
+  )
+  vi.spyOn(api, 'pair')
+  render(<App />)
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Pairing token' }), {
+    target: { value: TOKEN },
+  })
+  for (const command of ['embegrav pair', 'pnpm start pair']) {
+    fireEvent.click(screen.getByRole('button', { name: `Copy ${command}` }))
+    expect(writeText).toHaveBeenLastCalledWith(command)
+  }
+  expect(api.pair).not.toHaveBeenCalled()
+  await screen.findAllByText('Command copied to clipboard')
+})
+
 it('ignores a pairing token in the query string', async () => {
   window.history.replaceState(null, '', `/?token=${TOKEN}`)
   vi.spyOn(api, 'pair')

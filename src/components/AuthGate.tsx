@@ -3,6 +3,7 @@ import { api, getSession, onUnauthorized, setSession } from '@/api'
 import { useToast } from './Toast'
 import IconLoader from '~icons/lucide/loader-circle'
 import IconKey from '~icons/lucide/key-round'
+import IconCopy from '~icons/lucide/copy'
 
 /** Parameters of a link such as `/?repo=C:\src\app#token=ABCD2345EFGH`. */
 export interface LinkParams {
@@ -127,6 +128,32 @@ export function AuthGate({ children }: { children: (link: LinkParams) => ReactNo
   return <Fragment key={generation}>{children(link)}</Fragment>
 }
 
+function PairCommand({ command }: { command: string }) {
+  const toast = useToast()
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(command)
+      toast.show('success', 'Command copied to clipboard', undefined, 2000)
+    } catch {
+      toast.show('error', 'Could not copy. Select the command and copy it manually.')
+    }
+  }
+
+  return (
+    <div className="flex items-center justify-between rounded border border-border bg-bg-2 pl-3 pr-1 py-1">
+      <code className="mono select-all">{command}</code>
+      <button
+        type="button"
+        className="icon-btn"
+        title={`Copy ${command}`}
+        onClick={() => void copy()}
+      >
+        <IconCopy className="w-4 h-4" />
+      </button>
+    </div>
+  )
+}
+
 function PairingScreen({
   initialError,
   onPair,
@@ -161,9 +188,15 @@ function PairingScreen({
           <IconKey className="w-4 h-4" /> Pair this browser
         </h1>
         <p className="text-fg-muted">
-          This browser is not paired with the Embegrav server. Run{' '}
-          <code className="mono">embegrav pair</code> in a terminal and open the printed link, or
-          paste the pairing token here.
+          Run this command in a terminal on the machine running Embegrav.
+        </p>
+        <PairCommand command="embegrav pair" />
+        <p className="text-fg-muted">
+          If running from source, run this in the Embegrav project directory instead.
+        </p>
+        <PairCommand command="pnpm start pair" />
+        <p className="text-fg-muted">
+          Open the link printed in the terminal or paste the single-use token below.
         </p>
         <div className="flex gap-2">
           <input
